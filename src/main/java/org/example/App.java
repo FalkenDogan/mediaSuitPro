@@ -18,8 +18,10 @@ import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 
+import javax.net.ssl.SSLException;
 import java.io.*;
 import java.net.URL;
+import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +30,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1010,18 +1013,45 @@ public class App extends Application {
         Path downloadDir = getDownloadDirectory().resolve("images");
         Files.createDirectories(downloadDir);
 
+        if (isInstagramUrl(url)) {
+            downloadInstagramImages(url, downloadDir);
+            return;
+        }
+
         Platform.runLater(() -> {
             statusLabel.setText("Connecting to web page...");
             logArea.appendText("Connecting via Jsoup: " + url + "\n");
         });
 
-        Document doc = Jsoup.connect(url)
-                .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .timeout(15000)
-                .get();
+        String html = fetchHtmlWithFallback(url, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+        Document doc = Jsoup.parse(html, url);
 
         Elements images = doc.select("img");
-        int total = images.size();
+        List<String> imageUrls = new ArrayList<>();
+        for (Element img : images) {
+            String imgUrl = img.absUrl("src");
+            if (!imgUrl.isEmpty()) {
+                imageUrls.add(imgUrl);
+            }
+        }
+
+        downloadImageList(imageUrls, downloadDir, "image_");
+    }
+
+    private void downloadInstagramImages(String url, Path downloadDir) throws Exception {
+        Platform.runLater(() -> {
+            statusLabel.setText("Connecting to Instagram...");
+            logArea.appendText("Fetching Instagram post: " + url + "\n");
+        });
+
+        String shortcode = extractInstagramShortcode(url);
+        List<String> imageUrls = extractInstagramImageUrls(url, shortcode);
+        String prefix = (shortcode != null && !shortcode.isEmpty()) ? ("instagram_" + shortcode + "_") : "instagram_";
+        downloadImageList(imageUrls, downloadDir, prefix);
+    }
+
+    private void downloadImageList(List<String> imageUrls, Path downloadDir, String filePrefix) {
+        int total = imageUrls.size();
         Platform.runLater(() -> logArea.appendText("Found images count: " + total + "\n"));
 
         if (total == 0) {
@@ -1034,7 +1064,7 @@ public class App extends Application {
         }
 
         int count = 0;
-        for (Element img : images) {
+        for (String imgUrl : imageUrls) {
             if (downloadCancelled) {
                 Platform.runLater(() -> {
                     statusLabel.setText("Cancelled by user.");
@@ -1043,22 +1073,19 @@ public class App extends Application {
                 });
                 return;
             }
-            String imgUrl = img.absUrl("src");
-            if (!imgUrl.isEmpty()) {
-                count++;
-                final int currentCount = count;
-                final String finalImgUrl = imgUrl;
-                Platform.runLater(() -> logArea.appendText("[" + currentCount + "/" + total + "] Downloading: " + finalImgUrl + "\n"));
+            count++;
+            final int currentCount = count;
+            final String finalImgUrl = imgUrl;
+            Platform.runLater(() -> logArea.appendText("[" + currentCount + "/" + total + "] Downloading: " + finalImgUrl + "\n"));
 
-                try {
-                    downloadFile(imgUrl, downloadDir.resolve("image_" + currentCount + ".jpg").toString());
-                } catch (IOException e) {
-                    Platform.runLater(() -> logArea.appendText("[ERROR] Failed to download: " + finalImgUrl + " - " + e.getMessage() + "\n"));
-                }
-
-                final double progress = (double) currentCount / total;
-                Platform.runLater(() -> progressBar.setProgress(progress));
+            try {
+                downloadFile(imgUrl, downloadDir.resolve(filePrefix + currentCount + ".jpg").toString());
+            } catch (IOException e) {
+                Platform.runLater(() -> logArea.appendText("[ERROR] Failed to download: " + finalImgUrl + " - " + e.getMessage() + "\n"));
             }
+
+            final double progress = (double) currentCount / total;
+            Platform.runLater(() -> progressBar.setProgress(progress));
         }
 
         final int finalCount = count;
@@ -1072,15 +1099,220 @@ public class App extends Application {
         });
     }
 
-    private static void downloadFile(String fileUrl, String fileName) throws IOException {
-        try (BufferedInputStream in = new BufferedInputStream(new URL(fileUrl).openStream());
-             FileOutputStream fileOutputStream = new FileOutputStream(fileName)) {
+    private static boolean isInstagramUrl(String url) {
+        if (url == null) return false;
+        String lower = url.toLowerCase();
+        return lower.contains("instagram.com/") || lower.contains("instagr.am/");
+    }
 
-            byte[] dataBuffer = new byte[1024];
-            int bytesRead;
-            while ((bytesRead = in.read(dataBuffer, 0, 1024)) != -1) {
-                fileOutputStream.write(dataBuffer, 0, bytesRead);
+    private static String extractInstagramShortcode(String url) {
+        Matcher m = Pattern.compile("/(?:p|reel|tv)/([A-Za-z0-9_-]+)").matcher(url);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private List<String> extractInstagramImageUrls(String url, String shortcode) throws IOException {
+        Set<String> urls = new LinkedHashSet<>();
+
+        String html = fetchHtmlWithFallback(url, "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)");
+
+        if (shortcode != null && !shortcode.isEmpty()) {
+            String marker = "\"code\":\"" + shortcode + "\"";
+            int searchFrom = 0;
+            while (true) {
+                int idx = html.indexOf(marker, searchFrom);
+                if (idx < 0) break;
+                searchFrom = idx + marker.length();
+
+                int windowEnd = Math.min(html.length(), idx + 250000);
+                String window = html.substring(idx, windowEnd);
+
+                int carouselIdx = window.indexOf("\"carousel_media\":[");
+                if (carouselIdx >= 0 && carouselIdx < 15000) {
+                    int arrStart = window.indexOf('[', carouselIdx);
+                    String carouselJson = extractJsonArray(window, arrStart);
+                    if (carouselJson != null) {
+                        extractCandidateUrls(carouselJson, urls);
+                    }
+                }
+
+                if (urls.isEmpty()) {
+                    int imgVerIdx = window.indexOf("\"image_versions2\":{\"candidates\":[{\"url\":\"");
+                    if (imgVerIdx >= 0 && imgVerIdx < 15000) {
+                        extractFirstCandidateUrl(window.substring(imgVerIdx), urls);
+                    }
+                }
+
+                if (!urls.isEmpty()) {
+                    break;
+                }
             }
+        }
+
+        if (urls.isEmpty()) {
+            Document doc = Jsoup.parse(html, url);
+            Element ogImage = doc.selectFirst("meta[property=og:image]");
+            if (ogImage != null && !ogImage.attr("content").isEmpty()) {
+                urls.add(ogImage.attr("content"));
+            }
+        }
+
+        if (urls.isEmpty()) {
+            String fbHtml = fetchHtmlWithFallback(url, "facebookexternalhit/1.1");
+            Document fbDoc = Jsoup.parse(fbHtml, url);
+            Element ogImage = fbDoc.selectFirst("meta[property=og:image]");
+            if (ogImage != null && !ogImage.attr("content").isEmpty()) {
+                urls.add(ogImage.attr("content"));
+            }
+        }
+
+        return new ArrayList<>(urls);
+    }
+
+    private static void extractCandidateUrls(String json, Set<String> out) {
+        Matcher m = Pattern.compile("\"image_versions2\":\\{\"candidates\":\\[\\{\"url\":\"([^\"]+)\"").matcher(json);
+        while (m.find()) {
+            String decoded = unescapeJsonString(m.group(1));
+            if (!decoded.isEmpty()) {
+                out.add(decoded);
+            }
+        }
+    }
+
+    private static void extractFirstCandidateUrl(String json, Set<String> out) {
+        Matcher m = Pattern.compile("\"image_versions2\":\\{\"candidates\":\\[\\{\"url\":\"([^\"]+)\"").matcher(json);
+        if (m.find()) {
+            String decoded = unescapeJsonString(m.group(1));
+            if (!decoded.isEmpty()) {
+                out.add(decoded);
+            }
+        }
+    }
+
+    private static String extractJsonArray(String text, int openBracketIndex) {
+        if (openBracketIndex < 0 || openBracketIndex >= text.length() || text.charAt(openBracketIndex) != '[') {
+            return null;
+        }
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        for (int i = openBracketIndex; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (ch == '\\') {
+                if (inStr) esc = true;
+                continue;
+            }
+            if (ch == '"') {
+                inStr = !inStr;
+                continue;
+            }
+            if (!inStr) {
+                if (ch == '[') depth++;
+                else if (ch == ']') {
+                    depth--;
+                    if (depth == 0) {
+                        return text.substring(openBracketIndex, i + 1);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String unescapeJsonString(String s) {
+        String unescaped = s.replace("\\/", "/");
+        Matcher m = Pattern.compile("\\\\u([0-9a-fA-F]{4})").matcher(unescaped);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            char ch = (char) Integer.parseInt(m.group(1), 16);
+            m.appendReplacement(sb, Matcher.quoteReplacement(String.valueOf(ch)));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private String fetchHtmlWithFallback(String url, String userAgent) throws IOException {
+        try {
+            return Jsoup.connect(url)
+                    .userAgent(userAgent)
+                    .timeout(15000)
+                    .get()
+                    .html();
+        } catch (SSLException sslEx) {
+            Platform.runLater(() -> logArea.appendText("[INFO] Jsoup SSL fallback to curl...\n"));
+            return fetchViaCurl(url, userAgent);
+        }
+    }
+
+    private static String fetchViaCurl(String url, String userAgent) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder("curl", "-sL", "-A", userAgent, "--max-time", "20", url);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String output;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+            output = sb.toString();
+        }
+        try {
+            int exit = p.waitFor();
+            if (exit != 0) {
+                throw new IOException("curl failed with exit code " + exit);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while running curl", e);
+        }
+        return output;
+    }
+
+    private static void downloadFile(String fileUrl, String fileName) throws IOException {
+        try {
+            URLConnection conn = new URL(fileUrl).openConnection();
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            try (BufferedInputStream in = new BufferedInputStream(conn.getInputStream());
+                 FileOutputStream fileOutputStream = new FileOutputStream(fileName)) {
+
+                byte[] dataBuffer = new byte[4096];
+                int bytesRead;
+                while ((bytesRead = in.read(dataBuffer, 0, dataBuffer.length)) != -1) {
+                    fileOutputStream.write(dataBuffer, 0, bytesRead);
+                }
+            }
+        } catch (SSLException sslEx) {
+            downloadFileViaCurl(fileUrl, fileName);
+        }
+    }
+
+    private static void downloadFileViaCurl(String fileUrl, String fileName) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(
+                "curl", "-sL", "--fail",
+                "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "--max-time", "30",
+                "-o", fileName,
+                fileUrl
+        );
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        try (InputStream is = p.getInputStream()) {
+            is.readAllBytes();
+        }
+        try {
+            int exit = p.waitFor();
+            if (exit != 0) {
+                throw new IOException("curl download failed with exit code " + exit);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while downloading via curl", e);
         }
     }
 
